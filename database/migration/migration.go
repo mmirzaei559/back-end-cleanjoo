@@ -3,70 +3,121 @@ package migration
 import (
 	"fmt"
 	"log"
-	"strings"
+	"time"
 
 	"github.com/mmirzaei559/back-end-cleanjoo/database"
 	"github.com/mmirzaei559/back-end-cleanjoo/model/entity"
 )
 
 func RunMigration() {
-	err := database.DB.AutoMigrate(
-		&entity.User{},
-		&entity.Admin{},
-		&entity.AdminLog{},
-		&entity.Product{},
-		&entity.ProductVariant{},
-		&entity.ProductVariantEditHistory{},
-		&entity.Image{},
-		&entity.Color{},
-		&entity.Size{},
-		&entity.Gender{},
-		&entity.Model{},
-		&entity.Category{},
-		&entity.Order{},
-		&entity.OrderItem{},
-		&entity.Payment{},
-		&entity.ShippingAddress{},
-		&entity.Review{},
-		&entity.Cart{},
-		&entity.Discount{},
-		&entity.Blog{},
-		&entity.BlogCategory{},
-		&entity.BlogTag{},
-		&entity.BlogImage{},
-		&entity.BlogComment{},
-	)
+	// Disable foreign key checks (for MySQL)
+	database.DB.Exec("SET FOREIGN_KEY_CHECKS = 0")
 
-	if err != nil {
-		log.Fatalf("Failed to autoMigrate schema: %v", err)
+	// Migration groups in proper order
+	migrationGroups := [][]interface{}{
+		// Group 1: Independent tables with no foreign keys
+		{
+			&entity.Color{},
+			&entity.Size{},
+			&entity.Gender{},
+			&entity.Model{},
+			&entity.BlogCategory{},
+			&entity.BlogTag{},
+		},
+
+		// Group 2: Tables that only depend on Group 1
+		{
+			&entity.User{},
+			&entity.Category{},
+		},
+
+		// Group 3: Tables that depend on User
+		{
+			&entity.Admin{},
+			&entity.ShippingAddress{},
+			&entity.Cart{},
+		},
+
+		// Group 4: Tables that depend on both User and other tables
+		{
+			&entity.Product{},
+			&entity.Blog{},
+		},
+
+		// Group 5: Tables with more complex dependencies
+		{
+			&entity.ProductVariant{},
+			&entity.Order{},
+			&entity.Review{},
+			&entity.BlogComment{},
+			&entity.BlogImage{},
+		},
+
+		// Group 6: Tables that depend on multiple other tables
+		{
+			&entity.ProductVariantEditHistory{},
+			&entity.OrderItem{},
+			&entity.Payment{},
+			&entity.Discount{},
+			&entity.AdminLog{},
+		},
+
+		// Group 7: Image tables (may reference multiple entities)
+		{
+			&entity.Image{},
+		},
 	}
 
-	// Manually create join tables (GORM doesn't auto-create these)
-	joinTables := []string{
-		"product_blog_relations", // Product <> Blog many2many
-		"blog_post_tags",         // Blog <> BlogTag many2many
+	// Run migrations for each group
+	for _, group := range migrationGroups {
+		if err := database.DB.AutoMigrate(group...); err != nil {
+			log.Fatalf("Migration failed: %v", err)
+		}
+	}
+
+	// Re-enable foreign key checks
+	database.DB.Exec("SET FOREIGN_KEY_CHECKS = 1")
+
+	// Create join tables
+	joinTables := []struct {
+		name  string
+		model interface{}
+	}{
+		{"product_blog_relations", &struct {
+			ProductID uint `gorm:"primaryKey"`
+			BlogID    uint `gorm:"primaryKey"`
+			CreatedAt time.Time
+		}{}},
+		{"blog_post_tags", &struct {
+			BlogID uint `gorm:"primaryKey"`
+			TagID  uint `gorm:"primaryKey"`
+		}{}},
 	}
 
 	for _, table := range joinTables {
-		if !database.DB.Migrator().HasTable(table) {
-			err := database.DB.Table(table).AutoMigrate(&struct{}{})
+		if !database.DB.Migrator().HasTable(table.name) {
+			err := database.DB.Table(table.name).AutoMigrate(table.model)
 			if err != nil {
-				log.Printf("Warning: Failed to create join table %s: %v", table, err)
+				log.Printf("Warning: Failed to create join table %s: %v", table.name, err)
 			}
 		}
 	}
 
-	// Add composite indexes that aren't auto-created
-	indexes := map[string]string{
-		"product_variants": "idx_product_attributes (product_id, color_id, size_id, gender_id, model_id)",
-		"admin_logs":       "idx_admin_action (admin_id, created_at)",
+	// Add composite indexes
+	indexes := []struct {
+		table   string
+		index   string
+		columns string
+	}{
+		{"product_variants", "idx_product_attributes", "product_id, color_id, size_id, gender_id, model_id"},
+		{"admin_logs", "idx_admin_action", "admin_id, created_at"},
 	}
 
-	for table, idx := range indexes {
-		if !database.DB.Migrator().HasIndex(table, idx) {
-			err := database.DB.Exec(fmt.Sprintf("CREATE INDEX %s ON %s(%s)", idx, table, strings.Split(idx, " ")[1])).Error
+	for _, idx := range indexes {
+		if !database.DB.Migrator().HasIndex(idx.table, idx.index) {
+			err := database.DB.Exec(fmt.Sprintf("CREATE INDEX %s ON %s(%s)", idx.index, idx.table, idx.columns)).Error
 			if err != nil {
-				log.Printf("Warning: Failed to create index on %s: %v", table, err)
+				log.Printf("Warning: Failed to create index %s on %s: %v", idx.index, idx.table, err)
 			}
 		}
 	}

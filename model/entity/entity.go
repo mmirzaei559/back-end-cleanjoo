@@ -3,16 +3,18 @@ package entity
 import (
 	"time"
 
+	"github.com/mmirzaei559/back-end-cleanjoo/utils"
 	"gorm.io/gorm"
 )
 
 type User struct {
 	UserID    uint           `json:"user_id" gorm:"primaryKey;autoIncrement"`
-	IsAdmin   bool           `json:"-" gorm:"default:false;index"`       // Admin flag
-	Email     string         `json:"email" gorm:"unique;not null;index"` // Index on email
+	IsAdmin   bool           `json:"-" gorm:"default:false;index"`
+	Email     string         `json:"email" gorm:"unique;not null;index"`
 	Password  string         `json:"-" gorm:"column:password;select:false;not null"`
-	FirstName string         `json:"first_name" gorm:"index"` // Index on first_name
-	LastName  string         `json:"last_name" gorm:"index"`  // Index on last_name
+	FirstName string         `json:"first_name" gorm:"index"`
+	LastName  string         `json:"last_name" gorm:"index"`
+	Phone     string         `json:"phone" gorm:"index"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"deleted_at,omitempty"`
@@ -25,7 +27,7 @@ type Admin struct {
 	Privileges string         `json:"privileges" gorm:"type:enum('content','products','full');default:'content'"`
 	CreatedAt  time.Time      `json:"created_at"`
 	UpdatedAt  time.Time      `json:"updated_at"`
-	DeletedAt  gorm.DeletedAt `gorm:"index" json:"deleted_at,omitempty"`
+	DeletedAt  gorm.DeletedAt `json:"-" gorm:"index"`
 }
 
 type AdminLog struct {
@@ -71,9 +73,10 @@ type ProductVariant struct {
 	ID            uint           `json:"product_variant_id" gorm:"primaryKey"`
 	ProductID     uint           `json:"product_id" gorm:"not null"`
 	ColorID       uint           `json:"color_id" gorm:"not null"`
-	SizeID        uint           `json:"size_id" gorm:"not null"`
 	GenderID      uint           `json:"gender_id" gorm:"not null"`
 	ModelID       uint           `json:"model_id" gorm:"not null"`
+	SizeID        *uint          `json:"size_id" gorm:"index"` // Changed to pointer (nullable)
+	Size          *Size          `json:"size,omitempty" gorm:"foreignKey:SizeID"`
 	Stock         int            `json:"stock" gorm:"not null;default:0;check:stock >= 0"`
 	Price         float64        `json:"price" gorm:"not null;index"`
 	PackCount     int            `json:"pack_count"`
@@ -100,7 +103,6 @@ type ProductVariant struct {
 	Composition   string         `json:"composition"`
 	Product       Product        `json:"-" gorm:"foreignKey:ProductID"`
 	Color         Color          `json:"-" gorm:"foreignKey:ColorID"`
-	Size          Size           `json:"-" gorm:"foreignKey:SizeID"`
 	Gender        Gender         `json:"-" gorm:"foreignKey:GenderID"`
 	Model         Model          `json:"-" gorm:"foreignKey:ModelID"`
 	Images        []Image        `json:"-" gorm:"foreignKey:ProductVariantID"`
@@ -135,7 +137,7 @@ type Image struct {
 }
 
 type Color struct {
-	ID   uint   `json:"id" gorm:"  primaryKey"`
+	ID   uint   `json:"id" gorm:"primaryKey"`
 	Name string `json:"name" gorm:"unique;not null"`
 }
 
@@ -209,7 +211,6 @@ type ShippingAddress struct {
 	State       string         `json:"state" gorm:"not null;index"`
 	PostalCode  string         `json:"postal_code" gorm:"not null;index"`
 	Country     string         `json:"country" gorm:"not null;index"`
-	User        User           `json:"-" gorm:"foreignKey:UserID"` // Foreign key relationship
 	CreatedAt   time.Time      `json:"created_at"`
 	UpdatedAt   time.Time      `json:"updated_at"`
 	DeletedAt   gorm.DeletedAt `json:"-" gorm:"index,column:deleted_at"`
@@ -321,4 +322,36 @@ type BlogComment struct {
 	CreatedAt time.Time      `json:"created_at" gorm:"index"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `json:"-" gorm:"index"`
+}
+
+type PasswordResetToken struct {
+	ID        uint      `gorm:"primaryKey"`
+	Token     string    `gorm:"uniqueIndex;size:64;not null"`
+	UserID    uint      `gorm:"not null"`
+	User      User      `gorm:"foreignKey:UserID;constraint:OnDelete:CASCADE"`
+	ExpiresAt time.Time `gorm:"not null;index"`
+	CreatedAt time.Time `gorm:"not null"`
+}
+
+// BeforeCreate generates a secure token before creation
+func (t *PasswordResetToken) BeforeCreate(tx *gorm.DB) error {
+	token, err := utils.GenerateRandomString(32)
+	if err != nil {
+		return err
+	}
+	t.Token = token
+	t.ExpiresAt = time.Now().Add(1 * time.Hour) // 1 hour expiration
+	return nil
+}
+
+// Relationship models (for many-to-many relationships)
+type ProductBlogRelation struct {
+	ProductID uint `gorm:"primaryKey"`
+	BlogID    uint `gorm:"primaryKey"`
+	CreatedAt time.Time
+}
+
+type BlogPostTag struct {
+	BlogID uint `gorm:"primaryKey"`
+	TagID  uint `gorm:"primaryKey"`
 }

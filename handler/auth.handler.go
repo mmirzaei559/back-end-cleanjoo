@@ -1,231 +1,240 @@
 package handler
 
 import (
-	"log"
-	// "os"
-	"strings"
 	"time"
 
-	"github.com/dgrijalva/jwt-go"
-	"github.com/go-playground/validator/v10"
 	"github.com/gofiber/fiber/v2"
-	"github.com/mmirzaei559/back-end-cleanjoo/database"
+	"gorm.io/gorm"
+
 	"github.com/mmirzaei559/back-end-cleanjoo/model/entity"
-	"github.com/mmirzaei559/back-end-cleanjoo/model/request"
 	"github.com/mmirzaei559/back-end-cleanjoo/utils"
 )
 
-func Login(ctx *fiber.Ctx) error {
-	loginRequest := new(request.LoginRequest)
-	if err := ctx.BodyParser(loginRequest); err != nil {
-		return err
+type AuthHandler struct {
+	DB *gorm.DB
+}
+
+type PasswordHandler struct {
+	DB *gorm.DB
+}
+
+type AllHandlers struct {
+	AuthHandler     *AuthHandler
+	UserHandler     *UserHandler
+	AdminHandler    *AdminHandler
+	ProductHandler  *ProductHandler
+	PasswordHandler *PasswordHandler
+}
+
+type LoginRequest struct {
+	Email    string `json:"email" validate:"required,email"`
+	Password string `json:"password" validate:"required,min=8"`
+}
+
+// RegisterUser handles user registration
+func (h *AuthHandler) RegisterUser(c *fiber.Ctx) error {
+	type RegisterRequest struct {
+		Email     string `json:"email" validate:"required,email"`
+		Password  string `json:"password" validate:"required,min=8"`
+		FirstName string `json:"first_name" validate:"required"`
+		LastName  string `json:"last_name" validate:"required"`
 	}
-	log.Println(loginRequest)
 
-	// VALIDASI REQUEST
-	validate := validator.New()
-	errValidate := validate.Struct(loginRequest)
-	if errValidate != nil {
-		return ctx.Status(400).JSON(fiber.Map{
-			"message": "failed",
-			"error":   errValidate.Error(),
-		})
+	var req RegisterRequest
+	if err := c.BodyParser(&req); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid request body")
 	}
 
-	//	CHECK AVAILABLE USER
-	var user entity.User
-	err := database.DB.First(&user, "phone = ?", loginRequest.Phone).Error
+	// Validate input
+	if err := utils.ValidateStruct(req); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, err.Error())
+	}
 
+	// Check if user exists
+	var existingUser entity.User
+	if err := h.DB.Where("email = ?", req.Email).First(&existingUser).Error; err == nil {
+		return utils.RespondWithError(c, fiber.StatusConflict, "Email already registered")
+	}
+
+	// Hash password
+	hashedPassword, err := utils.HashPassword(req.Password)
 	if err != nil {
-		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-			"type":      "wrong",
-			"error":     "wrong credential",
-			"status":    fiber.StatusUnauthorized,
-			"errorTime": time.Now(),
-		})
+		utils.LogError(err, "RegisterUser password hash")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not process password")
 	}
 
-	//	CHECK VALIDATION PASSWORD
-	isValid := utils.CheckPasswordHash(loginRequest.Password, user.Password)
-	if !isValid {
-		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-			"type":      "wrong",
-			"error":     "wrong credential",
-			"status":    fiber.StatusUnauthorized,
-			"errorTime": time.Now(),
-		})
+	// Create user
+	user := entity.User{
+		Email:     req.Email,
+		Password:  hashedPassword,
+		FirstName: req.FirstName,
+		LastName:  req.LastName,
+		IsAdmin:   false,
 	}
 
-	// AdminRole := os.Getenv("ADMIN_ROLE")
-	// AdminEmail := os.Getenv("ADMIN_EMAIL")
-
-	//	GENERATE JWT
-	claims := jwt.MapClaims{}
-	claims["id"] = user.ID
-	claims["first_name"] = user.FirstName
-	claims["last_name"] = user.LastName
-	claims["email"] = user.Email
-	claims["exp"] = time.Now().Add(time.Minute * 60).Unix()
-	// if user.Email == AdminEmail {
-	// 	claims["role"] = AdminRole
-	// } else {
-	// 	claims["role"] = "user"
-	// }
-
-	token, errGenerateToken := utils.GenerateToken(&claims)
-	if errGenerateToken != nil {
-		log.Println(errGenerateToken)
-		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-			"message": "GenerateToken - wrong credential",
-		})
+	if err := h.DB.Create(&user).Error; err != nil {
+		utils.LogError(err, "RegisterUser create")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not create user")
 	}
 
-	ctx.Set("Content-Type", "application/json; charset=utf-8")
+	// Generate JWT
+	token, err := utils.GenerateUserJWT(user.UserID)
+	if err != nil {
+		utils.LogError(err, "RegisterUser JWT")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not generate token")
+	}
 
-	return ctx.JSON(fiber.Map{
-		"token":   token,
-		"key":     "User",
-		"type":    "login",
-		"message": "user login successfully",
-		"status":  fiber.StatusOK,
+	return c.Status(fiber.StatusCreated).JSON(fiber.Map{
+		"token": token,
+		"user": fiber.Map{
+			"id":         user.UserID,
+			"email":      user.Email,
+			"first_name": user.FirstName,
+			"last_name":  user.LastName,
+		},
 	})
 }
 
-func Register(ctx *fiber.Ctx) error {
-	user := new(request.UserCreateRequest)
-	if err := ctx.BodyParser(user); err != nil {
-		return err
+// LoginUser handles user authentication
+func (h *AuthHandler) LoginUser(c *fiber.Ctx) error {
+
+	var req LoginRequest
+	if err := c.BodyParser(&req); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid request body")
 	}
 
-	// VALIDATE DATA REQUEST
-	validate := validator.New()
-	errValidate := validate.Struct(user)
-	if errValidate != nil {
-
-		if strings.Contains(errValidate.Error(), "'FirstName' failed on the 'required'") {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-				"key":   "FirstName",
-				"type":  "required",
-				"error": "a value for the First Name field is required",
-			})
-		}
-		if strings.Contains(errValidate.Error(), "'LastName' failed on the 'required'") {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-				"key":   "LastName",
-				"type":  "required",
-				"error": "a value for the Last Name field is required",
-			})
-		}
-		if strings.Contains(errValidate.Error(), "'Email' failed on the 'required'") {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-				"key":   "Email",
-				"type":  "required",
-				"error": "a value for the Email field is required",
-			})
-		}
-		if strings.Contains(errValidate.Error(), "'Email' failed on the 'email'") {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-				"key":   "Email",
-				"type":  "email pattern",
-				"error": "Invalid value for email",
-			})
-		}
-		if strings.Contains(errValidate.Error(), "'Password' failed on the 'required'") {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-				"key":   "Password",
-				"type":  "required",
-				"error": "a value for the Password field is required",
-			})
-		}
-		if strings.Contains(errValidate.Error(), "'Password' failed on the 'min'") || strings.Contains(errValidate.Error(), "'Password' failed on the 'max'") {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-				"key":   "Password",
-				"type":  "Password pattern",
-				"error": "Invalid value for Password",
-			})
-		}
-		if strings.Contains(errValidate.Error(), "'Phone' failed on the 'required'") {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-				"key":   "Phone",
-				"type":  "required",
-				"error": "a value for the Phone number field is required",
-			})
-		}
-		if strings.Contains(errValidate.Error(), "'Phone' failed on the 'min'") || strings.Contains(errValidate.Error(), "'Phone' failed on the 'max'") {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-				"key":   "Phone",
-				"type":  "Phone pattern",
-				"error": "Invalid value for Phone number",
-			})
-		}
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"key":   "failed",
-			"type":  "undefined",
-			"error": errValidate.Error(),
-		})
+	// Validate the struct
+	if err := utils.ValidateStruct(req); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, err.Error())
 	}
 
-	// CHECK AVAILABLE USER
-
-	var isEmailUserExist entity.User
-	var isPhoneUserExist entity.User
-
-	errCheckEmail := database.DB.First(&isEmailUserExist, "email = ?", user.Email).Error
-	errCheckPhone := database.DB.First(&isPhoneUserExist, "phone = ?", user.Phone).Error
-
-	if errCheckEmail == nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"key":       "Email",
-			"type":      "duplicate",
-			"error":     "user already exist",
-			"status":    fiber.StatusBadRequest,
-			"errorTime": time.Now(),
-		})
+	var user entity.User
+	if err := h.DB.Where("email = ?", req.Email).First(&user).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return utils.RespondWithError(c, fiber.StatusUnauthorized, "Invalid credentials")
+		}
+		utils.LogError(err, "LoginUser find")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not authenticate")
 	}
 
-	if errCheckPhone == nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"key":       "Phone",
-			"type":      "duplicate",
-			"error":     "user already exist",
-			"status":    fiber.StatusBadRequest,
-			"errorTime": time.Now(),
-		})
+	if !utils.CheckPasswordHash(req.Password, user.Password) {
+		return utils.RespondWithError(c, fiber.StatusUnauthorized, "Invalid credentials")
 	}
 
-	newUser := entity.User{
-		FirstName: user.FirstName,
-		LastName:  user.LastName,
-		Email:     user.Email,
-		Phone:     user.Phone,
-		Address:   user.Address,
-	}
-
-	hashedPassword, err := utils.HashingPassword(user.Password)
+	token, err := utils.GenerateUserJWT(user.UserID)
 	if err != nil {
-		log.Println(err)
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"key":   "Password",
-			"type":  "hash",
-			"error": "internal server error",
-		})
+		utils.LogError(err, "LoginUser JWT")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not generate token")
 	}
 
-	newUser.Password = hashedPassword
+	// Don't return password hash in user data
+	user.Password = ""
 
-	errCreateUser := database.DB.Create(&newUser).Error
-	if errCreateUser != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"key":   "User",
-			"type":  "create",
-			"error": "failed to store data",
-		})
+	return c.JSON(fiber.Map{
+		"token": token,
+		"user":  user,
+	})
+}
+
+// RequestPasswordReset handles password reset requests
+func (h *PasswordHandler) RequestPasswordReset(c *fiber.Ctx) error {
+	type RequestReset struct {
+		Email string `json:"email" validate:"required,email"`
 	}
 
-	return ctx.JSON(fiber.Map{
-		"key":     "User",
-		"type":    "create",
-		"message": "user created successfully",
-		"data":    newUser,
+	var req RequestReset
+	if err := c.BodyParser(&req); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid request format")
+	}
+
+	// Validate input
+	if err := utils.ValidateStruct(req); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, err.Error())
+	}
+
+	var user entity.User
+	if err := h.DB.Where("email = ?", req.Email).First(&user).Error; err != nil {
+		// Security: Don't reveal if user doesn't exist
+		if err == gorm.ErrRecordNotFound {
+			return c.JSON(fiber.Map{
+				"message": "If this email exists, a reset link has been sent",
+			})
+		}
+		utils.LogError(err, "RequestPasswordReset find")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not process request")
+	}
+
+	// Create reset token
+	token := entity.PasswordResetToken{
+		UserID:    user.UserID,
+		ExpiresAt: time.Now().Add(1 * time.Hour),
+	}
+
+	if err := h.DB.Create(&token).Error; err != nil {
+		utils.LogError(err, "RequestPasswordReset create")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not create reset token")
+	}
+
+	// In production: Send email with reset link
+	// utils.SendResetEmail(user.Email, token.Token)
+
+	return c.JSON(fiber.Map{
+		"message": "If this email exists, a reset link has been sent",
+		// Development only:
+		"token": token.Token,
+	})
+}
+
+// ResetPassword handles password reset with token
+func (h *PasswordHandler) ResetPassword(c *fiber.Ctx) error {
+	type ResetRequest struct {
+		Token       string `json:"token" validate:"required"`
+		NewPassword string `json:"new_password" validate:"required,min=8"`
+	}
+
+	var req ResetRequest
+	if err := c.BodyParser(&req); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid request format")
+	}
+
+	// Validate input
+	if err := utils.ValidateStruct(req); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, err.Error())
+	}
+
+	// Verify token
+	var token entity.PasswordResetToken
+	if err := h.DB.Where("token = ? AND expires_at > ?", req.Token, time.Now()).
+		First(&token).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid or expired token")
+		}
+		utils.LogError(err, "ResetPassword token find")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not verify token")
+	}
+
+	// Hash new password
+	hashedPassword, err := utils.HashPassword(req.NewPassword)
+	if err != nil {
+		utils.LogError(err, "ResetPassword hash")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not process password")
+	}
+
+	// Update password
+	if err := h.DB.Model(&entity.User{}).
+		Where("user_id = ?", token.UserID).
+		Update("password", hashedPassword).Error; err != nil {
+		utils.LogError(err, "ResetPassword update")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not update password")
+	}
+
+	// Delete used token
+	if err := h.DB.Delete(&token).Error; err != nil {
+		utils.LogError(err, "ResetPassword token delete")
+		// Continue despite error since password was updated
+	}
+
+	return c.JSON(fiber.Map{
+		"message": "Password has been reset successfully",
 	})
 }

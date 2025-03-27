@@ -1,164 +1,294 @@
 package handler
 
 import (
-	"log"
+	"errors"
 
-	"github.com/mmirzaei559/back-end-cleanjoo/database"
 	"github.com/mmirzaei559/back-end-cleanjoo/model/entity"
-	"github.com/mmirzaei559/back-end-cleanjoo/model/request"
+	"github.com/mmirzaei559/back-end-cleanjoo/utils"
+	"gorm.io/gorm"
 
 	"github.com/gofiber/fiber/v2"
 )
 
-func GetAllUser(ctx *fiber.Ctx) error {
+// UserHandler struct to hold DB connection
+type UserHandler struct {
+	DB *gorm.DB
+}
+
+// CreateUser creates a new regular user
+func (h *UserHandler) CreateUser(c *fiber.Ctx) error {
+	var user entity.User
+	if err := c.BodyParser(&user); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid request body")
+	}
+
+	// Hash password
+	hashedPassword, err := utils.HashPassword(user.Password)
+	if err != nil {
+		utils.LogError(err, "CreateUser password hash")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not process password")
+	}
+
+	user.Password = hashedPassword
+	user.IsAdmin = false
+
+	if err := h.DB.Create(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrDuplicatedKey) {
+			return utils.RespondWithError(c, fiber.StatusConflict, "User already exists")
+		}
+		utils.LogError(err, "CreateUser database create")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not create user")
+	}
+
+	return c.Status(fiber.StatusCreated).JSON(user)
+}
+
+// GetAllUsers returns paginated list of users
+func (h *UserHandler) GetAllUsers(c *fiber.Ctx) error {
+	pagination := utils.GetPaginationParams(c)
+	offset := (pagination.Page - 1) * pagination.Limit
+
 	var users []entity.User
+	var total int64
 
-	//userInfo := ctx.Locals("userInfo").(jwt.MapClaims)
-	//log.Println("email :: ", userInfo["email"])
-
-	result := database.DB.Debug().Find(&users)
-	if result.Error != nil {
-		log.Println(result.Error)
+	if err := h.DB.Model(&entity.User{}).Count(&total).Error; err != nil {
+		utils.LogError(err, "GetAllUsers count")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not fetch users")
 	}
-	//err := database.DB.Find(&users).Error
-	//if err != nil {
-	//	log.Println(err)
-	//}
-	return ctx.JSON(users)
+
+	if err := h.DB.Offset(offset).Limit(pagination.Limit).Find(&users).Error; err != nil {
+		utils.LogError(err, "GetAllUsers find")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not fetch users")
+	}
+
+	return c.JSON(utils.CreatePaginatedResponse(c, users, total, pagination.Page, pagination.Limit))
 }
 
-func GetByIdUser(ctx *fiber.Ctx) error {
-	userId := ctx.Params("id")
-
-	var user entity.User
-	err := database.DB.First(&user, "id = ?", userId).Error
+// GetUser returns a single user by ID
+func (h *UserHandler) GetUser(c *fiber.Ctx) error {
+	userID, err := utils.ParseUint(c.Params("id"))
 	if err != nil {
-		return ctx.Status(404).JSON(fiber.Map{
-			"key":   "User",
-			"type":  "404",
-			"error": "user not found",
-		})
-	}
-
-	return ctx.JSON(fiber.Map{
-		"key":     "User",
-		"type":    "create",
-		"message": "user found successfully",
-		"data":    user,
-	})
-}
-
-func UserUpdateProfile(ctx *fiber.Ctx) error {
-	userRequest := new(request.UserUpdateRequest)
-	if err := ctx.BodyParser(userRequest); err != nil {
-		return ctx.Status(400).JSON(fiber.Map{
-			"key":   "User",
-			"type":  "400",
-			"error": "bad request",
-		})
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid user ID format")
 	}
 
 	var user entity.User
-
-	userId := ctx.Params("id")
-	// CHECK AVAILABLE USER
-	err := database.DB.First(&user, "id = ?", userId).Error
-	if err != nil {
-		return ctx.Status(404).JSON(fiber.Map{
-			"key":   "User",
-			"type":  "404",
-			"error": "user not found",
-		})
+	if err := h.DB.First(&user, userID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return utils.RespondWithError(c, fiber.StatusNotFound, "User not found")
+		}
+		utils.LogError(err, "GetUser find")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not fetch user")
 	}
 
-	// UPDATE USER DATA
-	if userRequest.FirstName != "" && userRequest.LastName != "" && userRequest.Address != "" && userRequest.Phone != "" {
-		user.FirstName = userRequest.FirstName
-		user.LastName = userRequest.LastName
-		user.Address = userRequest.Address
-		user.Phone = userRequest.Phone
-	}
-
-	errUpdate := database.DB.Save(&user).Error
-	if errUpdate != nil {
-		return ctx.Status(500).JSON(fiber.Map{
-			"key":   "save",
-			"type":  "500",
-			"error": "internal server error",
-		})
-	}
-
-	return ctx.JSON(fiber.Map{
-		"message": "success",
-		"data":    user,
-	})
+	return c.JSON(user)
 }
 
-func UserUpdateEmail(ctx *fiber.Ctx) error {
-	userRequest := new(request.UserEmailRequest)
-	if err := ctx.BodyParser(userRequest); err != nil {
-		return ctx.Status(400).JSON(fiber.Map{
-			"message": "bad request",
-		})
+// UpdateUser updates user details
+func (h *UserHandler) UpdateUser(c *fiber.Ctx) error {
+	userID, err := utils.ParseUint(c.Params("id"))
+	if err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid user ID format")
 	}
 
 	var user entity.User
-	var isEmailUserExist entity.User
+	if err := h.DB.First(&user, userID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return utils.RespondWithError(c, fiber.StatusNotFound, "User not found")
+		}
+		utils.LogError(err, "UpdateUser find")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not fetch user")
+	}
 
-	userId := ctx.Params("id")
-	// CHECK AVAILABLE USER
-	err := database.DB.First(&user, "id = ?", userId).Error
+	var updateData entity.User
+	if err := c.BodyParser(&updateData); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid request body")
+	}
+
+	// Protect sensitive fields
+	updateData.Password = ""
+	updateData.IsAdmin = user.IsAdmin
+
+	if err := h.DB.Model(&user).Updates(updateData).Error; err != nil {
+		utils.LogError(err, "UpdateUser update")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not update user")
+	}
+
+	return c.JSON(user)
+}
+
+// DeleteUser soft deletes a user
+func (h *UserHandler) DeleteUser(c *fiber.Ctx) error {
+	userID, err := utils.ParseUint(c.Params("id"))
 	if err != nil {
-		return ctx.Status(404).JSON(fiber.Map{
-			"message": "user not found",
-		})
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid user ID format")
 	}
 
-	// CHECK AVAILABLE EMAIL
-
-	errCheckEmail := database.DB.First(&isEmailUserExist, "email = ?", userRequest.Email).Error
-	if errCheckEmail == nil {
-		return ctx.Status(402).JSON(fiber.Map{
-			"message": "email already used.",
-		})
+	var user entity.User
+	if err := h.DB.First(&user, userID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return utils.RespondWithError(c, fiber.StatusNotFound, "User not found")
+		}
+		utils.LogError(err, "DeleteUser find")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not fetch user")
 	}
 
-	// UPDATE USER DATA
-	user.Email = userRequest.Email
-
-	errUpdate := database.DB.Save(&user).Error
-	if errUpdate != nil {
-		return ctx.Status(500).JSON(fiber.Map{
-			"message": "internal server error",
-		})
+	if err := h.DB.Delete(&user).Error; err != nil {
+		utils.LogError(err, "DeleteUser delete")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not delete user")
 	}
 
-	return ctx.JSON(fiber.Map{
-		"message": "success",
-		"data":    user,
+	return c.SendStatus(fiber.StatusNoContent)
+}
+
+// GetUserAddress gets a user's shipping address
+func (h *UserHandler) GetUserAddress(c *fiber.Ctx) error {
+	userID, err := utils.ParseUint(c.Params("id"))
+	if err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid user ID format")
+	}
+
+	var address entity.ShippingAddress
+	if err := h.DB.Where("user_id = ?", userID).First(&address).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return utils.RespondWithError(c, fiber.StatusNotFound, "Address not found")
+		}
+		utils.LogError(err, "GetUserAddress find")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not fetch address")
+	}
+
+	return c.JSON(address)
+}
+
+// UpdateUserAddress updates or creates a shipping address
+func (h *UserHandler) UpdateUserAddress(c *fiber.Ctx) error {
+	userID, err := utils.ParseUint(c.Params("id"))
+	if err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid user ID format")
+	}
+
+	var address entity.ShippingAddress
+	if err := c.BodyParser(&address); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid address data")
+	}
+
+	// Validate ownership
+	if address.UserID != 0 && address.UserID != userID {
+		return utils.RespondWithError(c, fiber.StatusForbidden, "Address does not belong to user")
+	}
+	address.UserID = userID
+
+	// Check for existing address
+	var existing entity.ShippingAddress
+	err = h.DB.Where("user_id = ?", userID).First(&existing).Error
+
+	if err == nil {
+		// Update existing
+		if err := h.DB.Model(&existing).Updates(address).Error; err != nil {
+			utils.LogError(err, "UpdateUserAddress update")
+			return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not update address")
+		}
+		return c.JSON(existing)
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		utils.LogError(err, "UpdateUserAddress find")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Database error")
+	}
+
+	// Create new
+	if err := h.DB.Create(&address).Error; err != nil {
+		utils.LogError(err, "UpdateUserAddress create")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not create address")
+	}
+
+	return c.Status(fiber.StatusCreated).JSON(address)
+}
+
+// LoginUser handles user authentication
+func (h *UserHandler) LoginUser(c *fiber.Ctx) error {
+	var credentials struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+
+	if err := c.BodyParser(&credentials); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid request body")
+	}
+
+	var user entity.User
+	if err := h.DB.Where("email = ?", credentials.Email).First(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return utils.RespondWithError(c, fiber.StatusUnauthorized, "Invalid credentials")
+		}
+		utils.LogError(err, "LoginUser find")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not authenticate")
+	}
+
+	if !utils.CheckPasswordHash(credentials.Password, user.Password) {
+		return utils.RespondWithError(c, fiber.StatusUnauthorized, "Invalid credentials")
+	}
+
+	token, err := utils.GenerateUserJWT(user.UserID)
+	if err != nil {
+		utils.LogError(err, "LoginUser JWT")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not generate token")
+	}
+
+	return c.JSON(fiber.Map{
+		"token": token,
+		"user": fiber.Map{
+			"id":    user.UserID,
+			"email": user.Email,
+		},
 	})
 }
 
-func DeleteUser(ctx *fiber.Ctx) error {
-	userId := ctx.Params("id")
+// GetCurrentUser returns authenticated user's profile
+func (h *UserHandler) GetCurrentUser(c *fiber.Ctx) error {
+	userID := c.Locals("userID").(uint)
+
 	var user entity.User
+	if err := h.DB.First(&user, userID).Error; err != nil {
+		utils.LogError(err, "GetCurrentUser find")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not fetch user")
+	}
 
-	//	CHECK AVAILABLE USER
-	err := database.DB.Debug().First(&user, "id=?", userId).Error
+	// Don't return password hash
+	user.Password = ""
+	return c.JSON(user)
+}
+
+// ChangePassword updates authenticated user's password
+func (h *UserHandler) ChangePassword(c *fiber.Ctx) error {
+	userID := c.Locals("userID").(uint)
+
+	var input struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+
+	if err := c.BodyParser(&input); err != nil {
+		return utils.RespondWithError(c, fiber.StatusBadRequest, "Invalid request body")
+	}
+
+	var user entity.User
+	if err := h.DB.First(&user, userID).Error; err != nil {
+		utils.LogError(err, "ChangePassword find")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not fetch user")
+	}
+
+	if !utils.CheckPasswordHash(input.CurrentPassword, user.Password) {
+		return utils.RespondWithError(c, fiber.StatusUnauthorized, "Current password is incorrect")
+	}
+
+	hashedPassword, err := utils.HashPassword(input.NewPassword)
 	if err != nil {
-		return ctx.Status(404).JSON(fiber.Map{
-			"message": "user not found",
-		})
+		utils.LogError(err, "ChangePassword hash")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not process password")
 	}
 
-	errDelete := database.DB.Debug().Delete(&user).Error
-	if errDelete != nil {
-		return ctx.Status(500).JSON(fiber.Map{
-			"message": "internal server error",
-		})
+	if err := h.DB.Model(&user).Update("password", hashedPassword).Error; err != nil {
+		utils.LogError(err, "ChangePassword update")
+		return utils.RespondWithError(c, fiber.StatusInternalServerError, "Could not update password")
 	}
 
-	return ctx.JSON(fiber.Map{
-		"message": "user was deleted",
-	})
+	return c.JSON(fiber.Map{"message": "Password updated successfully"})
 }
